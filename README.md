@@ -174,6 +174,10 @@ public class SomansaAuthResult {
 - HTTPS 통신을 통한 안전한 인증 요청
 - 타임아웃 설정으로 무한 대기 방지
 
+## 릴리스
+
+`deploy` 브랜치에 직접 merge/push하지 말고 `main` → `deploy` PR로 릴리스합니다. 직접 합치면 새 버전이 게시되지 않을 수 있습니다.
+
 ## 라이선스
 
 MIT License
