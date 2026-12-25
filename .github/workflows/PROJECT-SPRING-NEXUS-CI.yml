@@ -1,3 +1,12 @@
+# ===================================================================
+# Spring Nexus CI workflow
+# ===================================================================
+#
+# 🔑 Required GitHub Secrets
+# ===================================================================
+# GRADLE_PROPERTIES: contents of gradle.properties (includes Nexus credentials)
+# ===================================================================
+
 name: PROJECT-SPRING-NEXUS-CI
 
 on:
@@ -20,8 +29,31 @@ jobs:
     runs-on: ubuntu-latest
     
     steps:
+    # Comment text follows the repo language (version.yml options.language) (#769).
+    # Fetch only the catalog as a module in $RUNNER_TEMP and delete the fetched folder (so it does not clash with the later checkout)
+    # Fetched from the default branch — the merge ref of a PR closed event may already be gone
+    - name: Check out the message catalog
+      continue-on-error: true
+      uses: actions/checkout@v5
+      with:
+        sparse-checkout: |
+          .github/scripts/i18n
+          version.yml
+        sparse-checkout-cone-mode: false
+        path: .projectops-messages
+        ref: ${{ github.event.repository.default_branch }}
+
+    - name: Load comment messages
+      working-directory: ${{ github.workspace }}
+      run: |
+        python3 .projectops-messages/.github/scripts/i18n/messages.py js nexus_ci. \
+          --version-yml .projectops-messages/version.yml > "$RUNNER_TEMP/projectops-messages.cjs" \
+          || { echo "::warning::Message catalog not found, comments show message keys"
+               echo 'module.exports = { t: (k) => k, elapsed: (m, s) => (m > 0 ? `${m}m ${s}s` : `${s}s`), lang: "en" };' > "$RUNNER_TEMP/projectops-messages.cjs"; }
+        rm -rf .projectops-messages
+
     - name: Checkout Repository
-      uses: actions/checkout@v4
+      uses: actions/checkout@v5
       with:
         fetch-depth: 0
 
@@ -32,15 +64,17 @@ jobs:
         distribution: 'temurin'
 
     - name: Validate Gradle Wrapper
-      uses: gradle/wrapper-validation-action@v2
+      uses: gradle/wrapper-validation-action@b5418f5a58f5fd2eb486dd7efb368fe7be7eae45 # v2
       continue-on-error: true
 
     - name: Create gradle.properties from secret
+      env:
+        GRADLE_PROPERTIES: ${{ secrets.GRADLE_PROPERTIES }}
       run: |
-        echo -e "${{ secrets.GRADLE_PROPERTIES }}" > gradle.properties
+        echo -e "$GRADLE_PROPERTIES" > gradle.properties
 
     - name: Setup Gradle
-      uses: gradle/actions/setup-gradle@v4
+      uses: gradle/actions/setup-gradle@48b5f213c81028ace310571dc5ec0fbbca0b2947 # v4
       with:
         gradle-version: wrapper
 
@@ -78,33 +112,34 @@ jobs:
       id: report
       if: always()
       run: |
-        # 빌드 상태 확인 (exit code 기반)
-        COMPILE_STATUS="✅ 성공"
-        TEST_STATUS="✅ 성공"
-        BUILD_STATUS="✅ 성공"
+        # Status values are fixed outputs compared by later steps' if: conditions (shown per language only in the comment, #769)
+        # Check build status (exit code based)
+        COMPILE_STATUS="✅ passed"
+        TEST_STATUS="✅ passed"
+        BUILD_STATUS="✅ passed"
         
-        # 컴파일 상태 확인
+        # Check compile status
         COMPILE_EXIT_CODE="${{ steps.compile.outputs.compile_exit_code }}"
         if [ "$COMPILE_EXIT_CODE" != "0" ] && [ "$COMPILE_EXIT_CODE" != "" ]; then
-          COMPILE_STATUS="❌ 실패"
+          COMPILE_STATUS="❌ failed"
         fi
         
-        # 테스트 상태 확인  
+        # Check test status
         TEST_EXIT_CODE="${{ steps.test.outputs.test_exit_code }}"
         if [ "$TEST_EXIT_CODE" != "0" ] && [ "$TEST_EXIT_CODE" != "" ]; then
-          TEST_STATUS="❌ 실패"
+          TEST_STATUS="❌ failed"
         fi
         
-        # 빌드 상태 확인
+        # Check build status
         BUILD_EXIT_CODE="${{ steps.build.outputs.build_exit_code }}"
         if [ "$BUILD_EXIT_CODE" != "0" ] && [ "$BUILD_EXIT_CODE" != "" ]; then
-          BUILD_STATUS="❌ 실패"
+          BUILD_STATUS="❌ failed"
         fi
         
-        # 전체 빌드 상태
-        OVERALL_STATUS="✅ 성공"
+        # Overall build status
+        OVERALL_STATUS="✅ passed"
         if [ "$COMPILE_EXIT_CODE" != "0" ] || [ "$TEST_EXIT_CODE" != "0" ] || [ "$BUILD_EXIT_CODE" != "0" ]; then
-          OVERALL_STATUS="❌ 실패"
+          OVERALL_STATUS="❌ failed"
         fi
         
         echo "compile_status=$COMPILE_STATUS" >> $GITHUB_OUTPUT
@@ -116,71 +151,80 @@ jobs:
       id: errors
       if: always()
       run: |
-        # 컴파일 에러 추출
+        # Comment titles and guidance follow the repo language (#769). English without the catalog
+        msg() { python3 .github/scripts/i18n/messages.py get "$1" 2>/dev/null || printf '%s' "$2"; }
+
+        # Extract compile errors
         if [ -f compile_output.txt ] && [ "${{ steps.compile.outputs.compile_exit_code }}" != "0" ]; then
           echo "compile_errors<<EOF" >> $GITHUB_OUTPUT
-          echo "## 🚨 컴파일 에러" >> $GITHUB_OUTPUT
+          echo "$(msg nexus_ci.errors.compile_heading '## 🚨 Compile errors')" >> $GITHUB_OUTPUT
           echo "" >> $GITHUB_OUTPUT
           echo '```' >> $GITHUB_OUTPUT
-          grep -A 15 -B 15 "error\|Error\|ERROR\|FAILED\|Failed\|failed" compile_output.txt | head -60 >> $GITHUB_OUTPUT || echo "에러 로그를 찾을 수 없습니다." >> $GITHUB_OUTPUT
+          grep -A 15 -B 15 "error\|Error\|ERROR\|FAILED\|Failed\|failed" compile_output.txt | head -60 >> $GITHUB_OUTPUT || echo "$(msg nexus_ci.errors.compile_log_missing 'Could not find the error log.')" >> $GITHUB_OUTPUT
           echo '```' >> $GITHUB_OUTPUT
           echo "EOF" >> $GITHUB_OUTPUT
         fi
         
-        # 테스트 에러 추출
+        # Extract test errors
         if [ -f test_output.txt ] && [ "${{ steps.test.outputs.test_exit_code }}" != "0" ]; then
           echo "test_errors<<EOF" >> $GITHUB_OUTPUT
-          echo "## 🧪 테스트 실패" >> $GITHUB_OUTPUT
+          echo "$(msg nexus_ci.errors.test_heading '## 🧪 Test failures')" >> $GITHUB_OUTPUT
           echo "" >> $GITHUB_OUTPUT
           echo '```' >> $GITHUB_OUTPUT
-          grep -A 15 -B 15 "FAILED\|Failed\|failed\|error\|Error\|ERROR" test_output.txt | head -60 >> $GITHUB_OUTPUT || echo "테스트 에러 로그를 찾을 수 없습니다." >> $GITHUB_OUTPUT
+          grep -A 15 -B 15 "FAILED\|Failed\|failed\|error\|Error\|ERROR" test_output.txt | head -60 >> $GITHUB_OUTPUT || echo "$(msg nexus_ci.errors.test_log_missing 'Could not find the test error log.')" >> $GITHUB_OUTPUT
           echo '```' >> $GITHUB_OUTPUT
           echo "EOF" >> $GITHUB_OUTPUT
         fi
         
-        # 빌드 에러 추출
+        # Extract build errors
         if [ -f build_output.txt ] && [ "${{ steps.build.outputs.build_exit_code }}" != "0" ]; then
           echo "build_errors<<EOF" >> $GITHUB_OUTPUT
-          echo "## 📦 빌드 에러" >> $GITHUB_OUTPUT
+          echo "$(msg nexus_ci.errors.build_heading '## 📦 Build errors')" >> $GITHUB_OUTPUT
           echo "" >> $GITHUB_OUTPUT
           echo '```' >> $GITHUB_OUTPUT
-          grep -A 15 -B 15 "FAILED\|Failed\|failed\|error\|Error\|ERROR" build_output.txt | head -60 >> $GITHUB_OUTPUT || echo "빌드 에러 로그를 찾을 수 없습니다." >> $GITHUB_OUTPUT
+          grep -A 15 -B 15 "FAILED\|Failed\|failed\|error\|Error\|ERROR" build_output.txt | head -60 >> $GITHUB_OUTPUT || echo "$(msg nexus_ci.errors.build_log_missing 'Could not find the build error log.')" >> $GITHUB_OUTPUT
           echo '```' >> $GITHUB_OUTPUT
           echo "EOF" >> $GITHUB_OUTPUT
         fi
 
     - name: Comment on PR (Success)
-      if: github.event_name == 'pull_request' && steps.report.outputs.overall_status == '✅ 성공'
+      if: github.event_name == 'pull_request' && steps.report.outputs.overall_status == '✅ passed'
       uses: actions/github-script@v7
       with:
         github-token: ${{ secrets.GITHUB_TOKEN }}
         script: |
+          const { t } = require(`${process.env.RUNNER_TEMP}/projectops-messages.cjs`);
+          // Show the fixed status output in the comment language
+          const showStatus = (value) => ({ '✅ passed': t('nexus_ci.status.success'), '❌ failed': t('nexus_ci.status.failure') })[value] ?? value;
           const { data: comments } = await github.rest.issues.listComments({
             owner: context.repo.owner,
             repo: context.repo.repo,
             issue_number: context.issue.number,
           });
           
-          // 기존 봇 댓글 찾기
+          // Find the existing bot comment
           const botComment = comments.find(comment => 
             comment.user.type === 'Bot' && 
             comment.body.includes('🔧 CI Build Check')
           );
           
-          const successMessage = `## 🔧 CI Build Check 결과
-          
-          ### ✅ 빌드 성공!
-          
-          | 단계 | 상태 |
-          |------|------|
-          | 컴파일 | ${{ steps.report.outputs.compile_status }} |
-          | 테스트 | ${{ steps.report.outputs.test_status }} |
-          | 빌드 | ${{ steps.report.outputs.build_status }} |
-          
-          **전체 상태**: ${{ steps.report.outputs.overall_status }}
-          
-          ---
-          *🤖 GitHub Actions에 의해 자동 생성됨 - ${new Date().toLocaleString('ko-KR', { timeZone: 'Asia/Seoul' })}*`;
+          // The '🔧 CI Build Check' marker that finds the existing comment stays in the title in every language
+          const successMessage = [
+            t('nexus_ci.comment.heading', { marker: '🔧 CI Build Check' }),
+            '',
+            t('nexus_ci.comment.build_succeeded'),
+            '',
+            t('nexus_ci.comment.table_header'),
+            '|------|------|',
+            `| ${t('nexus_ci.label.compile')} | ${showStatus('${{ steps.report.outputs.compile_status }}')} |`,
+            `| ${t('nexus_ci.label.test')} | ${showStatus('${{ steps.report.outputs.test_status }}')} |`,
+            `| ${t('nexus_ci.label.build')} | ${showStatus('${{ steps.report.outputs.build_status }}')} |`,
+            '',
+            t('nexus_ci.comment.overall', { status: showStatus('${{ steps.report.outputs.overall_status }}') }),
+            '',
+            '---',
+            t('nexus_ci.comment.footer', { time: new Date().toLocaleString(t('nexus_ci.time.locale'), { timeZone: t('nexus_ci.time.zone') }) }),
+          ].join('\n');
           
           if (botComment) {
             await github.rest.issues.updateComment({
@@ -199,22 +243,25 @@ jobs:
           }
 
     - name: Comment on PR (Failure)
-      if: github.event_name == 'pull_request' && steps.report.outputs.overall_status == '❌ 실패'
+      if: github.event_name == 'pull_request' && steps.report.outputs.overall_status == '❌ failed'
       uses: actions/github-script@v7
       env:
-        ERRORS_BUILD_ERRORS: ${{ steps.errors.outputs.build_errors }}
-        ERRORS_TEST_ERRORS: ${{ steps.errors.outputs.test_errors }}
-        ERRORS_COMPILE_ERRORS: ${{ steps.errors.outputs.compile_errors }}
+        COMPILE_ERRORS: ${{ steps.errors.outputs.compile_errors }}
+        TEST_ERRORS: ${{ steps.errors.outputs.test_errors }}
+        BUILD_ERRORS: ${{ steps.errors.outputs.build_errors }}
       with:
         github-token: ${{ secrets.GITHUB_TOKEN }}
         script: |
+          const { t } = require(`${process.env.RUNNER_TEMP}/projectops-messages.cjs`);
+          // Show the fixed status output in the comment language
+          const showStatus = (value) => ({ '✅ passed': t('nexus_ci.status.success'), '❌ failed': t('nexus_ci.status.failure') })[value] ?? value;
           const { data: comments } = await github.rest.issues.listComments({
             owner: context.repo.owner,
             repo: context.repo.repo,
             issue_number: context.issue.number,
           });
           
-          // 기존 봇 댓글 찾기
+          // Find the existing bot comment
           const botComment = comments.find(comment => 
             comment.user.type === 'Bot' && 
             comment.body.includes('🔧 CI Build Check')
@@ -222,44 +269,47 @@ jobs:
           
           let errorDetails = '';
           
-          // 컴파일 에러 추가
-          if (process.env.ERRORS_COMPILE_ERRORS) {
-            errorDetails += process.env.ERRORS_COMPILE_ERRORS + '\n\n';
+          // Add compile errors
+          if (process.env.COMPILE_ERRORS) {
+            errorDetails += `${process.env.COMPILE_ERRORS}\n\n`;
           }
           
-          // 테스트 에러 추가  
-          if (process.env.ERRORS_TEST_ERRORS) {
-            errorDetails += process.env.ERRORS_TEST_ERRORS + '\n\n';
+          // Add test errors
+          if (process.env.TEST_ERRORS) {
+            errorDetails += `${process.env.TEST_ERRORS}\n\n`;
           }
           
-          // 빌드 에러 추가
-          if (process.env.ERRORS_BUILD_ERRORS) {
-            errorDetails += process.env.ERRORS_BUILD_ERRORS + '\n\n';
+          // Add build errors
+          if (process.env.BUILD_ERRORS) {
+            errorDetails += `${process.env.BUILD_ERRORS}\n\n`;
           }
           
-          const failureMessage = `## 🔧 CI Build Check 결과
-          
-          ### ❌ 빌드 실패!
-          
-          | 단계 | 상태 |
-          |------|------|
-          | 컴파일 | ${{ steps.report.outputs.compile_status }} |
-          | 테스트 | ${{ steps.report.outputs.test_status }} |
-          | 빌드 | ${{ steps.report.outputs.build_status }} |
-          
-          **전체 상태**: ${{ steps.report.outputs.overall_status }}
-          
-          ### 📋 에러 상세 정보
-          
-          ${errorDetails}
-          
-          ### 🔧 해결 방법
-          - 로컬에서 \`./gradlew clean build\` 명령어로 빌드를 확인해보세요
-          - 에러 메시지를 참고하여 코드를 수정해주세요
-          - 테스트가 실패한 경우 \`./gradlew test\` 명령어로 테스트를 실행해보세요
-          
-          ---
-          *🤖 GitHub Actions에 의해 자동 생성됨 - ${new Date().toLocaleString('ko-KR', { timeZone: 'Asia/Seoul' })}*`;
+          // The '🔧 CI Build Check' marker that finds the existing comment stays in the title in every language
+          const failureMessage = [
+            t('nexus_ci.comment.heading', { marker: '🔧 CI Build Check' }),
+            '',
+            t('nexus_ci.comment.build_failed'),
+            '',
+            t('nexus_ci.comment.table_header'),
+            '|------|------|',
+            `| ${t('nexus_ci.label.compile')} | ${showStatus('${{ steps.report.outputs.compile_status }}')} |`,
+            `| ${t('nexus_ci.label.test')} | ${showStatus('${{ steps.report.outputs.test_status }}')} |`,
+            `| ${t('nexus_ci.label.build')} | ${showStatus('${{ steps.report.outputs.build_status }}')} |`,
+            '',
+            t('nexus_ci.comment.overall', { status: showStatus('${{ steps.report.outputs.overall_status }}') }),
+            '',
+            t('nexus_ci.comment.error_details_heading'),
+            '',
+            errorDetails,
+            '',
+            t('nexus_ci.comment.fix_heading'),
+            t('nexus_ci.comment.fix_build'),
+            t('nexus_ci.comment.fix_errors'),
+            t('nexus_ci.comment.fix_tests'),
+            '',
+            '---',
+            t('nexus_ci.comment.footer', { time: new Date().toLocaleString(t('nexus_ci.time.locale'), { timeZone: t('nexus_ci.time.zone') }) }),
+          ].join('\n');
           
           if (botComment) {
             await github.rest.issues.updateComment({
@@ -283,8 +333,11 @@ jobs:
       with:
         github-token: ${{ secrets.GITHUB_TOKEN }}
         script: |
-          const conclusion = '${{ steps.report.outputs.overall_status }}' === '✅ 성공' ? 'success' : 'failure';
-          const summary = `빌드 검증이 ${conclusion === 'success' ? '성공' : '실패'}했습니다.`;
+          const { t } = require(`${process.env.RUNNER_TEMP}/projectops-messages.cjs`);
+          // Show the fixed status output in the check result language
+          const showStatus = (value) => ({ '✅ passed': t('nexus_ci.status.success'), '❌ failed': t('nexus_ci.status.failure') })[value] ?? value;
+          const conclusion = '${{ steps.report.outputs.overall_status }}' === '✅ passed' ? 'success' : 'failure';
+          const summary = t(conclusion === 'success' ? 'nexus_ci.check.summary_success' : 'nexus_ci.check.summary_failure');
           
           await github.rest.checks.create({
             owner: context.repo.owner,
@@ -297,15 +350,15 @@ jobs:
               title: '🔧 CI Build Check',
               summary: summary,
               text: `
-              컴파일: ${{ steps.report.outputs.compile_status }}
-              테스트: ${{ steps.report.outputs.test_status }}  
-              빌드: ${{ steps.report.outputs.build_status }}
+              ${t('nexus_ci.label.compile')}: ${showStatus('${{ steps.report.outputs.compile_status }}')}
+              ${t('nexus_ci.label.test')}: ${showStatus('${{ steps.report.outputs.test_status }}')}  
+              ${t('nexus_ci.label.build')}: ${showStatus('${{ steps.report.outputs.build_status }}')}
               `
             }
           });
 
     - name: Fail Job on Build Failure
-      if: steps.report.outputs.overall_status == '❌ 실패'
+      if: steps.report.outputs.overall_status == '❌ failed'
       run: |
-        echo "❌ 빌드가 실패했습니다. 위의 에러 메시지를 확인해주세요."
+        echo "❌ The build failed. Check the error messages above."
         exit 1
